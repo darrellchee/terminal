@@ -132,12 +132,20 @@ public:
     {
         Log::Comment(L"SetWindowTitle MOCK called...");
 
+        _windowTitle = title;
+        _setWindowTitleCount++;
+
         if (_setWindowTitleResult)
         {
             // Put into WEX strings for rich logging when they don't compare.
             VERIFY_ARE_EQUAL(String(_expectedWindowTitle.data(), gsl::narrow<int>(_expectedWindowTitle.size())),
                              String(title.data(), gsl::narrow<int>(title.size())));
         }
+    }
+
+    std::wstring_view GetWindowTitle() const override
+    {
+        return _windowTitle;
     }
 
     void UseAlternateScreenBuffer(const TextAttribute& /*attr*/) override
@@ -161,9 +169,11 @@ public:
         VERIFY_ARE_EQUAL(_expectedShowWindow, showOrHide);
     }
 
-    bool ResizeWindow(const til::CoordType /*width*/, const til::CoordType /*height*/) override
+    bool ResizeWindow(const til::CoordType width, const til::CoordType height) override
     {
         Log::Comment(L"ResizeWindow MOCK called...");
+        _resizeWindowCalled = true;
+        _resizeWindowSize = { width, height };
         return true;
     }
 
@@ -401,8 +411,12 @@ public:
 
     bool _setWindowTitleResult = false;
     std::wstring_view _expectedWindowTitle{};
+    std::wstring _windowTitle{};
+    size_t _setWindowTitleCount = 0;
     bool _setCodePageResult = false;
     bool _expectedShowWindow = false;
+    bool _resizeWindowCalled = false;
+    til::size _resizeWindowSize{};
 
     std::wstring _expectedMenuJson{};
     unsigned int _expectedReplaceLength = 0;
@@ -3044,6 +3058,107 @@ public:
         _pDispatch->SetWindowTitle({});
     }
 
+    TEST_METHOD(WindowTitleStackTest)
+    {
+        const auto setTitle = [&](const std::wstring_view title) {
+            _stateMachine->ProcessString(L"\x1b]2;" + std::wstring{ title } + L"\x1b\\");
+        };
+        const auto verifyPopRestores = [&](const std::wstring_view popSequence, const std::wstring_view expectedTitle) {
+            _testGetSet->_setWindowTitleCount = 0;
+            _stateMachine->ProcessString(popSequence);
+            VERIFY_ARE_EQUAL(size_t{ 1 }, _testGetSet->_setWindowTitleCount);
+            VERIFY_ARE_EQUAL(expectedTitle, _testGetSet->GetWindowTitle());
+        };
+        const auto verifyPopIgnored = [&](const std::wstring_view popSequence, const std::wstring_view expectedTitle) {
+            _testGetSet->_setWindowTitleCount = 0;
+            _stateMachine->ProcessString(popSequence);
+            VERIFY_ARE_EQUAL(size_t{ 0 }, _testGetSet->_setWindowTitleCount);
+            VERIFY_ARE_EQUAL(expectedTitle, _testGetSet->GetWindowTitle());
+        };
+
+        Log::Comment(L"Test 1: pushes and pops are last in, first out, and can be nested");
+        _testGetSet->_windowTitle = L"Original";
+        _stateMachine->ProcessString(L"\x1b[22;0t");
+        setTitle(L"One");
+        _stateMachine->ProcessString(L"\x1b[22;0t");
+        setTitle(L"Two");
+        VERIFY_ARE_EQUAL(std::wstring_view{ L"Two" }, _testGetSet->GetWindowTitle());
+        verifyPopRestores(L"\x1b[23;0t", L"One");
+        verifyPopRestores(L"\x1b[23;0t", L"Original");
+
+        Log::Comment(L"Test 2: Ps omitted, 0, 1 and 2 all push and pop the title");
+        const std::array<std::pair<std::wstring_view, std::wstring_view>, 4> pushPopSequences{ {
+            { L"\x1b[22t", L"\x1b[23t" },
+            { L"\x1b[22;0t", L"\x1b[23;0t" },
+            { L"\x1b[22;1t", L"\x1b[23;1t" },
+            { L"\x1b[22;2t", L"\x1b[23;2t" },
+        } };
+        for (const auto& [pushSequence, popSequence] : pushPopSequences)
+        {
+            setTitle(L"Saved");
+            _stateMachine->ProcessString(pushSequence);
+            setTitle(L"Other");
+            verifyPopRestores(popSequence, L"Saved");
+        }
+
+        Log::Comment(L"Test 3: Ps = 3 is ignored, for both push and pop");
+        setTitle(L"Before");
+        _stateMachine->ProcessString(L"\x1b[22;3t");
+        setTitle(L"After");
+        verifyPopIgnored(L"\x1b[23;0t", L"After");
+        setTitle(L"Kept");
+        _stateMachine->ProcessString(L"\x1b[22;0t");
+        setTitle(L"Changed");
+        verifyPopIgnored(L"\x1b[23;3t", L"Changed");
+        verifyPopRestores(L"\x1b[23;0t", L"Kept");
+
+        Log::Comment(L"Test 4: a pop on an empty stack does not set the title");
+        setTitle(L"Unchanged");
+        verifyPopIgnored(L"\x1b[23;0t", L"Unchanged");
+        verifyPopIgnored(L"\x1b[23t", L"Unchanged");
+
+        Log::Comment(L"Test 5: vim's order (22;2, 22;1, then 23;2, 23;1) restores the original title");
+        setTitle(L"Shell");
+        _stateMachine->ProcessString(L"\x1b[22;2t");
+        _stateMachine->ProcessString(L"\x1b[22;1t");
+        setTitle(L"Vim");
+        _stateMachine->ProcessString(L"\x1b[23;2t");
+        _stateMachine->ProcessString(L"\x1b[23;1t");
+        VERIFY_ARE_EQUAL(std::wstring_view{ L"Shell" }, _testGetSet->GetWindowTitle());
+    }
+
+    TEST_METHOD(WindowTitleStackLimitTest)
+    {
+        const auto titleFor = [](const size_t i) {
+            return std::wstring{ L"Title " } + std::to_wstring(i);
+        };
+
+        Log::Comment(L"Push 11 different titles");
+        for (size_t i = 1; i <= 11; i++)
+        {
+            _stateMachine->ProcessString(L"\x1b]2;" + titleFor(i) + L"\x1b\\");
+            _stateMachine->ProcessString(L"\x1b[22;0t");
+        }
+        _stateMachine->ProcessString(L"\x1b]2;Final\x1b\\");
+
+        Log::Comment(L"The first 10 pops restore the 10 newest titles in reverse order");
+        for (size_t i = 11; i >= 2; i--)
+        {
+            const auto expectedTitle = titleFor(i);
+            _testGetSet->_setWindowTitleCount = 0;
+            _stateMachine->ProcessString(L"\x1b[23;0t");
+            VERIFY_ARE_EQUAL(size_t{ 1 }, _testGetSet->_setWindowTitleCount);
+            VERIFY_ARE_EQUAL(std::wstring_view{ expectedTitle }, _testGetSet->GetWindowTitle());
+        }
+
+        Log::Comment(L"The 11th pop finds an empty stack, so the oldest title was dropped");
+        _testGetSet->_setWindowTitleCount = 0;
+        _stateMachine->ProcessString(L"\x1b[23;0t");
+        VERIFY_ARE_EQUAL(size_t{ 0 }, _testGetSet->_setWindowTitleCount);
+        const auto oldestKeptTitle = titleFor(2);
+        VERIFY_ARE_EQUAL(std::wstring_view{ oldestKeptTitle }, _testGetSet->GetWindowTitle());
+    }
+
     TEST_METHOD(TestMouseModes)
     {
         Log::Comment(L"Starting test...");
@@ -3886,6 +4001,37 @@ public:
         _pDispatch->WindowManipulation(DispatchTypes::WindowManipulationType::ReportCharacterCellSize, NULL, NULL);
         expectedResponse = fmt::format(L"\033[6;{};{}t", cellSize.height, cellSize.width);
         _testGetSet->ValidateInputEvent(expectedResponse.c_str());
+    }
+
+    TEST_METHOD(ResizeWindowOmittedParameters)
+    {
+        // Omitted parameters should preserve the current dimension, as in XTerm (GH#4417).
+        _testGetSet->PrepData();
+        const auto [textBuffer, viewport, _] = _testGetSet->GetBufferAndViewport();
+        const auto currentWidth = textBuffer.GetSize().Width();
+        const auto currentHeight = viewport.height();
+
+        const auto resize = [&](const auto& sequence) {
+            _testGetSet->_resizeWindowCalled = false;
+            _testGetSet->_resizeWindowSize = {};
+            _stateMachine->ProcessString(sequence);
+            VERIFY_IS_TRUE(_testGetSet->_resizeWindowCalled);
+            return _testGetSet->_resizeWindowSize;
+        };
+
+        Log::Comment(L"Both width and height specified");
+        VERIFY_ARE_EQUAL((til::size{ 100, 30 }), resize(L"\033[8;30;100t"));
+
+        Log::Comment(L"Width omitted (only height specified)");
+        VERIFY_ARE_EQUAL((til::size{ currentWidth, 30 }), resize(L"\033[8;30t"));
+        VERIFY_ARE_EQUAL((til::size{ currentWidth, 30 }), resize(L"\033[8;30;t"));
+
+        Log::Comment(L"Height omitted (only width specified)");
+        VERIFY_ARE_EQUAL((til::size{ 100, currentHeight }), resize(L"\033[8;;100t"));
+
+        Log::Comment(L"Both width and height omitted");
+        VERIFY_ARE_EQUAL((til::size{ currentWidth, currentHeight }), resize(L"\033[8t"));
+        VERIFY_ARE_EQUAL((til::size{ currentWidth, currentHeight }), resize(L"\033[8;;t"));
     }
 
     TEST_METHOD(MenuCompletionsTests)

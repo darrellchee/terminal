@@ -3507,8 +3507,15 @@ void AdaptDispatch::WindowManipulation(const DispatchTypes::WindowManipulationTy
         _pages.VisiblePage().Buffer().TriggerRedrawAll();
         break;
     case DispatchTypes::WindowManipulationType::ResizeWindowInCharacters:
-        _api.ResizeWindow(parameter2.value_or(0), parameter1.value_or(0));
+    {
+        // As with XTerm, an omitted height or width parameter means that the
+        // current dimension should be preserved (GH#4417). Note that this is
+        // different from an explicit zero, which in XTerm would request the
+        // display's height or width, and which we don't currently support.
+        const auto currentSize = _pages.VisiblePage().Size();
+        _api.ResizeWindow(parameter2.value_or(currentSize.width), parameter1.value_or(currentSize.height));
         break;
+    }
     case DispatchTypes::WindowManipulationType::ReportTextSizeInCharacters:
         reportSize(_pages.VisiblePage().Size());
         break;
@@ -3522,6 +3529,26 @@ void AdaptDispatch::WindowManipulation(const DispatchTypes::WindowManipulationTy
         break;
     case DispatchTypes::WindowManipulationType::ReportCharacterCellSize:
         reportSize(SixelParser::CellSizeForLevel());
+        break;
+    case DispatchTypes::WindowManipulationType::PushWindowTitle:
+        // The second parameter selects the icon title (1), the window
+        // title (2), or both (0 or omitted). We only have one title,
+        // and OSC 1 already sets it, so all three save the same value.
+        if (parameter1.value_or(0) <= 2)
+        {
+            if (_titleStack.size() >= _maxTitleStackSize)
+            {
+                _titleStack.erase(_titleStack.begin());
+            }
+            _titleStack.emplace_back(_api.GetWindowTitle());
+        }
+        break;
+    case DispatchTypes::WindowManipulationType::PopWindowTitle:
+        if (parameter1.value_or(0) <= 2 && !_titleStack.empty())
+        {
+            _api.SetWindowTitle(_titleStack.back());
+            _titleStack.pop_back();
+        }
         break;
     default:
         break;
